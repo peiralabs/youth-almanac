@@ -34,20 +34,31 @@ def event(**over):
     return e
 
 
-def run(events):
-    """Validate a synthetic region file and return its errors."""
+def check(events, feeds=None):
+    """Validate a synthetic region file and return (errors, warnings)."""
     doc = {"region": REGION, "name": "Test", "generated": "2026-10-01",
            "towns": [{"name": "Bentonville"}], "orgs": [], "events": events}
+    if feeds is not None:
+        doc["feeds"] = feeds
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "%s.json" % REGION)
         with open(p, "w", encoding="utf-8") as fh:
             json.dump(doc, fh)
-        errs, _warns, _counts = validate.check(p)
-    return errs
+        errs, warns, _counts = validate.check(p)
+    return errs, warns
+
+
+def run(events, feeds=None):
+    """Validate a synthetic region file and return its errors."""
+    return check(events, feeds)[0]
 
 
 def errors_matching(events, needle):
     return [e for e in run(events) if needle in e]
+
+
+def errors_matching_feeds(events, feeds, needle):
+    return [e for e in run(events, feeds) if needle in e]
 
 
 class UrlScheme(unittest.TestCase):
@@ -95,8 +106,53 @@ class SourceCoverage(unittest.TestCase):
         events = [event(src=s) for s in SOURCES]
         self.assertFalse(errors_matching(events, "produced no events"))
 
+    def test_quiet_source_with_live_feed_is_a_warning(self):
+        # The feed answered with records; none suited children this week.
+        events = [event(src=s) for s in SOURCES[:-1]]
+        feeds = {s: 50 for s in SOURCES}
+        errs, warns = check(events, feeds)
+        self.assertFalse([e for e in errs if "produced no events" in e])
+        self.assertTrue([w for w in warns if SOURCES[-1] in w
+                         and "none for this audience" in w])
+
+    def test_feed_that_returned_nothing_is_an_error(self):
+        events = [event(src=s) for s in SOURCES[:-1]]
+        feeds = {s: 50 for s in SOURCES}
+        feeds[SOURCES[-1]] = 0
+        errs = errors_matching_feeds(events, feeds, "produced no events")
+        self.assertTrue(errs)
+        self.assertIn(SOURCES[-1], errs[0])
+
+    def test_failed_source_absent_from_feeds_is_an_error(self):
+        # fetch_events.py leaves a source that raised out of "feeds".
+        events = [event(src=s) for s in SOURCES[:-1]]
+        feeds = {s: 50 for s in SOURCES[:-1]}
+        self.assertTrue(errors_matching_feeds(events, feeds, "produced no events"))
+
+    def test_non_integer_record_count_is_not_trusted(self):
+        events = [event(src=s) for s in SOURCES[:-1]]
+        for bad in (True, "50", None, -3):
+            feeds = {s: 50 for s in SOURCES}
+            feeds[SOURCES[-1]] = bad
+            self.assertTrue(errors_matching_feeds(events, feeds, "produced no events"),
+                            "record count %r was trusted" % (bad,))
+
     def test_registry_lists_sources(self):
         self.assertTrue(SOURCES, "registry declares no sources; other tests are vacuous")
+
+
+class FeedRecordCount(unittest.TestCase):
+    """fetch_events.py must report what the feed returned, not what it kept."""
+
+    def test_handler_reports_records_before_filtering(self):
+        import fetch_events
+        src = {"id": "x", "org": "Org", "town": "Bentonville", "events": [
+            {"title": "Story time", "date": "2000-01-01"},
+            {"title": "Lego Club", "date": "2000-01-02"}]}
+        got = fetch_events.from_json(src, "America/Chicago",
+                                     fetch_events.date.today())
+        self.assertEqual(len(got), 0)  # both dates are past
+        self.assertEqual(got.records, 2)
 
 
 class TemplateGuard(unittest.TestCase):
