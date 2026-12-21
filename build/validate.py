@@ -83,10 +83,25 @@ def check(path):
     # A source whose feed quietly breaks returns nothing, and the global event
     # floor never notices: losing the largest source here still clears it. Each
     # configured source has to show up on its own.
+    #
+    # Showing up means the feed returned records, not that any survived the
+    # filter. A small source (Crystal Bridges keeps 1-3 of ~700 records) has
+    # weeks with nothing for this audience; failing those stopped every refresh
+    # from 2026-12-07. Data without "feeds" predates the count and keeps the
+    # strict rule.
     counts = collections.Counter(e.get("src") for e in ev)
+    feeds = d.get("feeds") or {}
     configured = sources_for(d.get("region", ""))
     for sid in configured:
-        if not counts.get(sid):
+        if counts.get(sid):
+            continue
+        records = feeds.get(sid)
+        if isinstance(records, int) and not isinstance(records, bool) \
+                and records > 0:
+            warns.append("%s: source %r returned %d records but none for this "
+                         "audience - check its filter if this lasts"
+                         % (name, sid, records))
+        else:
             errs.append("%s: source %r produced no events - its feed is broken"
                         % (name, sid))
     for sid in sorted(k for k in counts if k and k not in configured):

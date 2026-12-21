@@ -329,11 +329,24 @@ def expand_rrule(start, rule, stop_date, tz):
     return out[:count] if count else out
 
 
+class Fetched(list):
+    """The events a source kept, plus how many records its feed returned.
+
+    A feed can return hundreds of records and keep none in a week with nothing
+    for this audience. validate.py needs that told apart from a dead feed.
+    """
+
+    def __init__(self, records):
+        super().__init__()
+        self.records = records
+
+
 def from_ics(src, tz, horizon):
     text = fetch(src["url"])
     relaxed = bool(src.get("all_ages_calendar"))
-    out = []
-    for e in ics_parse(text):
+    items = ics_parse(text)
+    out = Fetched(len(items))
+    for e in items:
         summary = strip_html(e.get("SUMMARY", ""))
         desc = strip_html(e.get("DESCRIPTION", ""))
         blob = summary + " " + desc + " " + (e.get("CATEGORIES", "") or "")
@@ -376,7 +389,7 @@ def from_communico(src, tz, horizon):
                       "types": []})
     qs = urllib.parse.urlencode({"event_type": 0, "req": req})
     raw = json.loads(fetch("https://%s/eeventcaldata?%s" % (src["host"], qs)))
-    out = []
+    out = Fetched(len(raw))
     for e in raw:
         title = re.sub(r"\s*\*\s*$", "", strip_html(e.get("title")))
         if not title:
@@ -416,7 +429,7 @@ def from_tessitura(src, tz, horizon):
     raw = json.loads(fetch(src["url"], data=body,
                            headers={"Content-Type": "application/json"}))
     recs = raw if isinstance(raw, list) else raw.get("data", [])
-    out, seen = [], set()
+    out, seen = Fetched(len(recs)), set()
     for e in recs:
         title = strip_html((e.get("ProductionSeason") or {}).get("Description"))
         when = (e.get("PerformanceDate") or "")[:19]
@@ -448,7 +461,7 @@ def from_tessitura(src, tz, horizon):
 
 def from_json(src, tz, horizon):
     """Hand-maintained listings committed to the registry."""
-    out = []
+    out = Fetched(len(src.get("events", [])))
     for e in src.get("events", []):
         try:
             d = datetime.strptime(e["date"], "%Y-%m-%d").date()
@@ -492,7 +505,7 @@ def build_region(path):
     reg = json.load(open(path, encoding="utf-8"))
     tz = reg.get("timezone", "America/Chicago")
     horizon = date.today() + timedelta(days=HORIZON_DAYS)
-    events, report = [], []
+    events, report, feeds = [], [], {}
     for src in reg["sources"]:
         fn = HANDLERS.get(src.get("type"))
         if not fn:
@@ -501,7 +514,12 @@ def build_region(path):
         try:
             got = fn(src, tz, horizon)
             events.extend(got)
-            report.append((src["id"], len(got), "ok"))
+            records = getattr(got, "records", None)
+            feeds[src["id"]] = records
+            status = "ok"
+            if not got and records:
+                status = "ok (%d records, none for this audience)" % records
+            report.append((src["id"], len(got), status))
         except Exception as exc:
             report.append((src["id"], 0, "FAIL %s: %s" % (type(exc).__name__, exc)))
 
@@ -522,6 +540,9 @@ def build_region(path):
         "orgs": [{"id": s["id"], "org": s["org"], "town": s["town"],
                   "phone": s.get("phone", ""), "site": s.get("site", "")}
                  for s in reg["sources"]],
+        # Records each feed returned before filtering; a source that failed
+        # is absent. validate.py reads this to tell a quiet week from an outage.
+        "feeds": feeds,
         "events": uniq,
     }
     return out, report
@@ -539,7 +560,7 @@ def main():
         print("\n%s  (%s)" % (data["name"], data["region"]))
         for sid, n, status in report:
             print("   %-24s %5d  %s" % (sid, n, status))
-            if status != "ok":
+            if not status.startswith("ok"):
                 failed = True
         dst = os.path.join(OUT, "%s.json" % data["region"])
         json.dump(data, open(dst, "w", encoding="utf-8"),
